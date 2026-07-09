@@ -262,21 +262,29 @@ static int CalculateSuccessChance(Character* actor, Character* target)
     if (target->isBeingCarried()) return 0;
     if (target->isDown()) return 100;
     if (IsCharacterSleeping(target)) {
+        // A sleeping target carries zero detection risk — perception doesn't
+        // factor in at all, and a maxed-out Stealth skill (100) reaches a
+        // true 100%, since there's genuinely nothing left to risk.
         float skill = GetStealthSkill(actor);
-        int chance  = 10 + (int)(skill * 0.5f);
-        if (chance > 95) chance = 95;
-        if (chance <  5) chance =  5;
-        
+        int chance  = 10 + (int)(skill * 0.9f);
+        if (chance > 100) chance = 100;
+        if (chance <  5)  chance =  5;
+
         return chance;
     }
-    // Actor is sneaking on an awake target — chance based on stealth vs perception
+    // Actor is sneaking on an awake target — chance based on stealth vs
+    // perception. Deliberately harder than the sleeping case at equal skill
+    // (lower base, lower multiplier) since an awake target can react to the
+    // attempt even while formally "undetected" — but still reaches 90% at
+    // max Stealth against an unperceptive target, so a highly skilled
+    // character isn't walled off from ever succeeding reliably.
     if (actor->isStealthMode()) {
         float skill = GetStealthSkill(actor);
         float perception = 0.0f;
         CharStats* ts = target->getStats();
         if (ts != NULL) perception = ts->perception;
-        int chance = 20 + (int)(skill * 0.4f) - (int)(perception * 0.3f);
-        if (chance > 70) chance = 70;
+        int chance = 5 + (int)(skill * 0.85f) - (int)(perception * 0.3f);
+        if (chance > 95) chance = 95;
         if (chance <  5) chance =  5;
 
         // Fold in the same blue/yellow/red sneak-detection eye the game shows
