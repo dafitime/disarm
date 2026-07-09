@@ -55,7 +55,8 @@ public:
 #define DISARM_REPATH_INTERVAL_MS 300
 #define DISARM_BTN_WIDTH_EXTRA    3
 #define DISARM_BTN_HEIGHT_SHRINK  3
-#define DISARM_PCT_PAD_SPACES     2
+#define DISARM_PCT_RIGHT_MARGIN       13
+#define DISARM_PCT_RIGHT_MARGIN_100   12
 #define DISARM_HARD_TIMEOUT_MS    5000
 #define DISARM_HARD_MAX_DIST      30.0f
 
@@ -825,24 +826,41 @@ void ContextMenu_show_hook(ContextMenu* thisptr, bool on, RootObject* what)
         }
     }
 
-    // Gradient colour for percentage: red (0%) -> green (100%). Green is the
-    // colour-picked #09bf00 sample as-is. Red starts from the #c21612 sample
-    // but pushed to a purer, more saturated red (R maxed, G/B pulled down)
-    // rather than uniformly brightened — R was already near-clamped at 1.0,
-    // so a flat multiplier only grew the small G/B channels further, diluting
-    // it toward pink instead of making it look brighter.
     float t = chance / 100.0f;
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
-    const float kRedR = 1.0f, kRedG = 0.05f, kRedB = 0.04f;            // brightened red
-    const float kGreenR = 0.0353f, kGreenG = 0.7490f, kGreenB = 0.0f;  // #09bf00
-    float pcR = kRedR + (kGreenR - kRedR) * t;
-    float pcG = kRedG + (kGreenG - kRedG) * t;
-    float pcB = kRedB + (kGreenB - kRedB) * t;
-    if (pcR > 1.0f) pcR = 1.0f;
-    if (pcG > 1.0f) pcG = 1.0f;
-    if (pcB > 1.0f) pcB = 1.0f;
-    MyGUI::Colour percentColour(pcR, pcG, pcB);
+    // Both paths share the same pure, fully-saturated red anchor at 0%
+    // (1.0, 0, 0) — full brightness, zero blue (blue+red reads as pink),
+    // zero green at the pure-red end (green+red reads as orange). Diagnostic
+    // logging confirmed the previous per-path reds (v1's 0.8-capped red,
+    // vanilla's literal BadBright) were both correct-as-specified but
+    // inherently dim — neither reaches true 1.0 intensity, and red at a
+    // given intensity reads as much dimmer than green at that same
+    // intensity to the human eye, which is why only red looked like an
+    // issue. Each path's green stays exactly as already confirmed correct.
+    MyGUI::Colour percentColour;
+    if (valOverlapsButton) {
+        // Dark UI: same v1 shape, red channel boosted 0.8 -> 1.0. Green
+        // stays at the confirmed-good 0.8 ceiling.
+        if (t <= 0.5f) {
+            float local   = t / 0.5f;
+            percentColour = MyGUI::Colour(1.0f, 0.8f * local, 0.0f);
+        } else {
+            float local   = (t - 0.5f) / 0.5f;
+            percentColour = MyGUI::Colour(1.0f * (1.0f - local), 0.8f, 0.0f);
+        }
+    } else {
+        // Vanilla: pure red -> the confirmed-good brightened green.
+        const float kRedR = 1.0f, kRedG = 0.0f, kRedB = 0.0f;
+        const float kGreenR = 0.03f, kGreenG = 1.0f, kGreenB = 0.0f;       // brightened green
+        float pcR = kRedR + (kGreenR - kRedR) * t;
+        float pcG = kRedG + (kGreenG - kRedG) * t;
+        float pcB = kRedB + (kGreenB - kRedB) * t;
+        if (pcR > 1.0f) pcR = 1.0f;
+        if (pcG > 1.0f) pcG = 1.0f;
+        if (pcB > 1.0f) pcB = 1.0f;
+        percentColour = MyGUI::Colour(pcR, pcG, pcB);
+    }
 
     // ---- Determine parent for our buttons ----
     // We add to mMainWidget (NOT optionsList) so the game's rebuild of
@@ -876,21 +894,27 @@ void ContextMenu_show_hook(ContextMenu* thisptr, bool on, RootObject* what)
     std::string valName = "DisarmPct_" + std::to_string((long long)g_buttonCounter);
     ++g_buttonCounter;
     if (valOverlapsButton) {
-        // Dark UI: same approach as the original v1 implementation — a
-        // Button-skinned overlay sized to match the main Disarm button
-        // exactly (not shifted — it has its own visible background, so
-        // moving the box itself makes that background stick out past the
-        // Disarm button's own edge). Shift the text left instead via extra
-        // trailing space padding within the same, unmoved box.
-        MyGUI::Button* valBtn = btnParent->createWidget<MyGUI::Button>(
-            "Kenshi_Button1",
-            MyGUI::IntCoord(absBtnLeft, absButtonTop, btnWidth, btnHeight),
+        // Dark UI: right-aligned to the end of the main Disarm button,
+        // pulled in by a margin. (The layout source file's raw fractions
+        // say the native value box should sit right at the button's own
+        // edge with no inset, but that didn't match what actually rendered
+        // in-game, so this empirically-tuned margin is the one confirmed
+        // correct — trust the in-game result over the on-paper math here.)
+        // 100% is one character wider than every other value ("100%" vs.
+        // e.g. "6%"), and needs a slightly smaller margin to land in the
+        // same visual spot as the shorter strings.
+        int pctMargin = (chance == 100) ? DISARM_PCT_RIGHT_MARGIN_100 : DISARM_PCT_RIGHT_MARGIN;
+        int pctBoxWidth = btnWidth - pctMargin;
+        if (pctBoxWidth < 1) pctBoxWidth = btnWidth;
+        MyGUI::TextBox* valText = btnParent->createWidget<MyGUI::TextBox>(
+            "Kenshi_TextboxStandardText",
+            MyGUI::IntCoord(absBtnLeft, absButtonTop, pctBoxWidth, btnHeight),
             MyGUI::Align::Default, valName);
-        valBtn->setCaption(std::to_string((long long)chance) + "%" + std::string(DISARM_PCT_PAD_SPACES, ' '));
-        valBtn->setTextAlign(MyGUI::Align::Right | MyGUI::Align::VCenter);
-        valBtn->setTextColour(percentColour);
-        valBtn->setNeedMouseFocus(false);
-        g_customWidgets.push_back(valBtn);
+        valText->setCaption(std::to_string((long long)chance) + "%");
+        valText->setTextAlign(MyGUI::Align::Right | MyGUI::Align::VCenter);
+        valText->setTextColour(percentColour);
+        valText->setNeedMouseFocus(false);
+        g_customWidgets.push_back(valText);
     } else {
         // Vanilla: separate, non-overlapping column via valueCoords, at its
         // natural (unshifted) position.
