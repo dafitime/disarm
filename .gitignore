@@ -1,0 +1,23 @@
+# Build output
+x64/
+.vs/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+Disarm.dll
+
+# VS user-specific settings
+*.user
+
+# Local build-output staging folder (mirrors the deployed mod package)
+/DisarmTool/
+
+# Third-party SDK/deps (large, separately maintained repo)
+KenshiLib_Examples_deps/
+
+# Unrelated leftover example files from a different project
+Kill Item.mod
+_Kill Item.img
+_Kill Item.info
