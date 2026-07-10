@@ -1,4 +1,4 @@
-# Disarm v1.4 — Changelog
+# Disarm v1.5 — Changelog
 
 ## New: Kick
 Right-click (or hold right-click) a loose weapon on the ground to bring up a
