@@ -14,7 +14,7 @@
     <VCProjectVersion>16.0</VCProjectVersion>
     <Keyword>Win32Proj</Keyword>
     <ProjectGuid>{a7f3c2e1-4b9d-4e5a-9c21-3f8b7d6e1a44}</ProjectGuid>
-    <RootNamespace>DisarmTool</RootNamespace>
+    <RootNamespace>Disarm</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -61,7 +61,7 @@
     <LinkIncremental>false</LinkIncremental>
     <IncludePath>$(KENSHILIB_DEPS_DIR);$(KENSHILIB_DIR)/Include;$(KENSHILIB_DIR)/Include/ogre;$(BOOST_INCLUDE_PATH);$(IncludePath)</IncludePath>
 
-    <LibraryPath>$(BOOST_INCLUDE_PATH)/stage/lib;$(KENSHILIB_DIR)/Libraries;D:\Games\DisarmTool\KenshiLib_Examples_deps\KenshiLib\Libraries\OgreMain_x64.lib;$(LibraryPath)</LibraryPath>
+    <LibraryPath>$(BOOST_INCLUDE_PATH)/stage/lib;$(KENSHILIB_DIR)/Libraries;$(LibraryPath)</LibraryPath>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <LinkIncremental>false</LinkIncremental>
