@@ -17,6 +17,26 @@ Disarm.dll
 # Third-party SDK/deps (large, separately maintained repo)
 KenshiLib_Examples_deps/
 
+# Third-party reference source, not part of this project
+RE_Kenshi-master/
+KenshiExtensionPlugin-ref/
+KenshiDirectControl-ref/
+
+# Internal debugging artifacts, not for publishing
+crash dump/
+animation-list.txt
+
+# Private dev tool, not distributed with the mod
+Disarm_Dev.cpp
+Disarm_Dev.vcxproj
+
+# Duplicate of the tracked "Disarm v1 Final.cpp" snapshot
+Disarm Final v1.4.cpp
+
+# Steam Workshop BBCode text, not part of the source project
+*_bbcode.txt
+mod-description-*.txt
+
 # Unrelated leftover example files from a different project
 Kill Item.mod
 _Kill Item.img

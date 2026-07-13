@@ -1,4 +1,20 @@
-// DisarmTool
+// Disarm, a Kenshi mod built on RE_Kenshi and KenshiLib by BFrizzleFoShizzle.
+// Copyright (C) 2026 dafitime
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+// Source: https://github.com/dafitime/disarm
 #include <Debug.h>
 #include <kenshi/Globals.h>
 #include <kenshi/GameWorld.h>
@@ -12,6 +28,8 @@
 #include <kenshi/CharMovement.h>
 #include <kenshi/PhysicsActual.h>
 #include <kenshi/util/UtilityT.h>
+#include <kenshi/AI/AI.h>
+#include <kenshi/AI/AITaskSystem.h>
 #include <ogre/OgreEntity.h>
 #include <ogre/OgreSceneNode.h>
 #include <ogre/Math/Simple/OgreAabb.h>
@@ -84,17 +102,19 @@ struct DisarmConfig {
     bool  destroyInsteadOfDrop;// if true, disarmed weapons are deleted instead of dropped on the ground
     bool  kickEnabled;         // master on/off for the Kick feature specifically
     float kickDistance;        // base distance a kicked item is moved (randomized up to +6 more each kick)
-    bool  allowAIRearm;        // if true, actively force-queues the native FIND_WEAPON order for characters we disarmed so they reliably try to rearm, instead of leaving it to vanilla's own inconsistent AI consideration
+    bool  allowAIRearm;        // if true, actively force-queues the native FIND_WEAPON order for characters we disarmed so they reliably try to rearm, instead of leaving it to vanilla's own inconsistent AI consideration — experimental, defaults off; live testing showed disarmed NPCs playing dead, getting back up, and then not reliably picking their dropped weapon back up (or any other) despite the forced order
     bool  koDropEnabled;       // master on/off for weapons dropping on knockout
     float koDropChanceMultiplier; // global scalar applied to the strength/athletics-based KO drop chance formula
+    bool  allowDisarmOwnSquad; // if true, Disarm/Kick/KO-drop can also target your own squadmates, not just enemies
 
     // v100 (VS2010) doesn't support C++11 in-class member initializers —
     // defaults live in this constructor instead.
     DisarmConfig()
         : modEnabled(true), allowStolenFlag(true),
           chanceMultiplier(1.0f), destroyInsteadOfDrop(false),
-          kickEnabled(true), kickDistance(25.0f), allowAIRearm(true),
-          koDropEnabled(true), koDropChanceMultiplier(1.0f)
+          kickEnabled(true), kickDistance(25.0f), allowAIRearm(false),
+          koDropEnabled(true), koDropChanceMultiplier(1.0f),
+          allowDisarmOwnSquad(false)
     {}
 };
 static DisarmConfig g_cfg;
@@ -104,7 +124,6 @@ static DisarmConfig g_cfg;
 #define DISARM_STAGNANT_CYCLES       10
 #define DISARM_HARD_TIMEOUT_MS       5000
 #define DISARM_STEALTH_XP_GAIN       15.0f
-#define DISARM_ALLOW_DISARM_OWN_SQUAD false
 #define DISARM_TRIGGER_CAUGHT_ON_FAIL true
 #define DISARM_PROGRESS_EPSILON   0.5f
 #define DISARM_REPATH_INTERVAL_MS 300
@@ -159,6 +178,7 @@ static void SaveDisarmSettings()
     file << "AllowAIRearm=" << (g_cfg.allowAIRearm ? 1 : 0) << "\n";
     file << "KODropEnabled=" << (g_cfg.koDropEnabled ? 1 : 0) << "\n";
     file << "KODropChanceMultiplier=" << g_cfg.koDropChanceMultiplier << "\n";
+    file << "AllowDisarmOwnSquad=" << (g_cfg.allowDisarmOwnSquad ? 1 : 0) << "\n";
     file << "DestroyInsteadOfDrop=" << (g_cfg.destroyInsteadOfDrop ? 1 : 0) << "\n";
 }
 
@@ -185,10 +205,11 @@ static void LoadDisarmSettings()
         else if (key == "AllowAIRearm")     g_cfg.allowAIRearm     = (val != "0");
         else if (key == "KODropEnabled")    g_cfg.koDropEnabled    = (val != "0");
         else if (key == "KODropChanceMultiplier") g_cfg.koDropChanceMultiplier = (float)atof(val.c_str());
+        else if (key == "AllowDisarmOwnSquad") g_cfg.allowDisarmOwnSquad = (val != "0");
         // Older ini files may still have ApproachDist/FallbackMaxDist/
-        // StagnantCycles/HardTimeoutMs/AllowDisarmOwnSquad/StealthXpGain/
-        // TriggerCaughtOnFail from a previous version — silently ignored,
-        // those are compile-time constants now.
+        // StagnantCycles/HardTimeoutMs/StealthXpGain/TriggerCaughtOnFail/
+        // KickHoldMs from a previous version — silently ignored, those are
+        // compile-time constants now.
     }
 }
 
@@ -237,18 +258,43 @@ struct RearmCandidate {
     hand  characterHandle;
     DWORD addedMs;
     DWORD lastOrderMs;
+    DWORD lastDiagMs;
 };
 static std::vector<RearmCandidate> g_rearmCandidates;
-#define DISARM_REARM_TIMEOUT_MS 60000
-#define DISARM_REARM_RETRY_MS   4000
+// Live testing (real names, real timestamps via Disarm_Dev) showed
+// characters getting silently dropped from this queue at almost exactly
+// 60000ms while STILL DOWN, in the middle of a chaotic multi-person fight —
+// before ever getting a single chance to stand up and receive a forced
+// FIND_WEAPON order. They'd eventually get up long after being dropped,
+// with nothing left to force a rearm and nothing but vanilla's own weak
+// native consideration to fall back on — which is what "stuck cycling
+// Medic/Aimless forever" actually was. 60s is not a safe assumption for how
+// long someone can stay down in an ongoing battle; 5 minutes gives real
+// runway without tracking anyone forever (isDead()/getCurrentWeapon() still
+// clear the entry the moment either becomes true, regardless of this cap).
+#define DISARM_REARM_TIMEOUT_MS 300000
+// Live testing (Disarm_Dev REARMDIAG) showed forceOrderInsert reliably wins
+// the goal immediately every time it's issued, but the character's own
+// native goal (e.g. self-Medic) reclaims priority within well under a
+// second — at the old 4000ms retry interval that meant losing the fight for
+// roughly 3 of every 4 seconds. Retrying every 500ms keeps our goal winning
+// far more of the time instead of mostly losing between reissues.
+#define DISARM_REARM_RETRY_MS   500
+#define DISARM_REARM_DIAG_MS    1000
+// Ceiling on how long IsHigherPriorityThanRearm() is allowed to keep
+// deferring a forced rearm — a generous window to actually finish treating a
+// wound or dealing with a real threat, but not an unconditional pass forever.
+#define DISARM_REARM_DEFER_CAP_MS 45000
 
 static void QueueRearmCandidate(Character* c)
 {
     if (c == NULL) return;
+    if (c->isAnimal() != NULL) return; // final safety net — animals should never enter the rearm queue at all
     RearmCandidate rc;
     rc.characterHandle = hand(c);
     rc.addedMs    = GetTickCount();
     rc.lastOrderMs = 0;
+    rc.lastDiagMs  = 0;
     g_rearmCandidates.push_back(rc);
 }
 
@@ -273,6 +319,24 @@ static bool  g_queuedKickActive = false;
 static hand  g_queuedKickActor;
 static hand  g_queuedKickItem;
 static DWORD g_queuedKickStartMs = 0;
+
+// A kick animation (playing "kicklow", the real martial-arts technique, on
+// the kicking character) was explored at length and ultimately abandoned:
+// AnimationClass::startAnimation() crashed the game (confirmed via minidump
+// analysis), AnimationClass::playAction() ran without crashing but never
+// visibly played anything, and the confirmed-correct pattern found by
+// reading KEP's real source — getAnimationData("kicklow") then
+// runAnimation(data, speed, layer, blend) — consistently returned NULL
+// across many repeated, isolated live tests, with and without a temporary
+// Martial Arts skill bump. Combat-technique animations appear to only be
+// reachable through the actual combat/AI decision system, not a simple
+// named lookup. If a custom, non-combat-technique animation is ever
+// authored and registered via FCS as a plain Action, wiring it in is
+// straightforward: AnimationData* d = actor->getAnimationClass()->
+// getAnimationData("name"); if (d) actor->getAnimationClass()->
+// runAnimation(d, 1.0f, d->layername, 1.0f); — held every frame for a short
+// window since a single call gets overridden almost immediately by the
+// character's own idle/movement logic.
 
 // ============================================================================
 // VELOCITY ESTIMATION / INTERCEPT MATH
@@ -355,12 +419,16 @@ static Ogre::Vector3 ComputeInterceptPoint(Ogre::Vector3 ap, Ogre::Vector3 tp)
 // ============================================================================
 // HELPERS
 // ============================================================================
-static float GetStealthSkill(Character* actor)
+// Disarming is thematically closer to pickpocketing (Thievery) than pure
+// Stealth (which is about not being seen/heard at all) — Thievery is
+// weighted as the main driver, with Stealth still contributing since
+// getting close undetected in the first place still matters.
+static float GetDisarmSkill(Character* actor)
 {
     if (actor == NULL) return 0.0f;
     CharStats* stats = actor->getStats();
     if (stats == NULL) return 0.0f;
-    return stats->stealth;
+    return stats->thieving * 0.65f + stats->stealth * 0.35f;
 }
 
 static std::string FloatToStr(float v)
@@ -426,9 +494,9 @@ static int CalculateSuccessChance(Character* actor, Character* target)
     if (target->isDown()) return 100;
     if (IsCharacterSleeping(target)) {
         // A sleeping target carries zero detection risk — perception doesn't
-        // factor in at all, and a maxed-out Stealth skill (100) reaches a
+        // factor in at all, and a maxed-out blended skill (100) reaches a
         // true 100%, since there's genuinely nothing left to risk.
-        float skill = GetStealthSkill(actor);
+        float skill = GetDisarmSkill(actor);
         int chance  = 10 + (int)(skill * 0.9f);
         chance = (int)(chance * g_cfg.chanceMultiplier);
         if (chance > 100) chance = 100;
@@ -443,14 +511,15 @@ static int CalculateSuccessChance(Character* actor, Character* target)
 
         return chance;
     }
-    // Actor is sneaking on an awake target — chance based on stealth vs
-    // perception. Deliberately harder than the sleeping case at equal skill
-    // (lower base, lower multiplier) since an awake target can react to the
-    // attempt even while formally "undetected" — but still reaches 90% at
-    // max Stealth against an unperceptive target, so a highly skilled
-    // character isn't walled off from ever succeeding reliably.
+    // Actor is sneaking on an awake target — chance based on the blended
+    // Thievery/Stealth skill vs perception. Deliberately harder than the
+    // sleeping case at equal skill (lower base, lower multiplier) since an
+    // awake target can react to the attempt even while formally
+    // "undetected" — but still reaches 90% at max skill against an
+    // unperceptive target, so a highly skilled character isn't walled off
+    // from ever succeeding reliably.
     if (actor->isStealthMode()) {
-        float skill = GetStealthSkill(actor);
+        float skill = GetDisarmSkill(actor);
         float perception = 0.0f;
         CharStats* ts = target->getStats();
         if (ts != NULL) perception = ts->perception;
@@ -486,7 +555,8 @@ static int CalculateSuccessChance(Character* actor, Character* target)
 static void DisarmCharacter(Character* actor, Character* target)
 {
     if (target == NULL) return;
-    if (target->isPlayerCharacter() && !DISARM_ALLOW_DISARM_OWN_SQUAD) return;
+    if (target->isPlayerCharacter() && !g_cfg.allowDisarmOwnSquad) return;
+    if (target->isAnimal() != NULL) return; // same reasoning as TryDropWeaponOnKO — animals aren't a valid target either
     Inventory* inv = target->getInventory();
     if (inv == NULL) return;
     lektor<Item*> weapons;
@@ -579,34 +649,41 @@ static void TryDropWeaponOnKO(Character* target)
 {
     if (!g_cfg.modEnabled || !g_cfg.koDropEnabled) return;
     if (target == NULL) return;
-    if (target->isPlayerCharacter() && !DISARM_ALLOW_DISARM_OWN_SQUAD) return;
+    if (target->isPlayerCharacter() && !g_cfg.allowDisarmOwnSquad) return;
+    // Animals (pack beasts included) have their own natural-attack
+    // placeholder (bite/claws/etc.) standing in for getCurrentWeapon(), the
+    // same category of non-real "weapon" as FISTS below — live testing
+    // confirmed a pack beast actually getting queued for rearm off the back
+    // of this. Animals have no business in any part of this system.
+    if (target->isAnimal() != NULL) return;
 
-    Inventory* inv = target->getInventory();
-    if (inv == NULL) return;
-    lektor<Item*> weapons;
-    inv->getEquippedWeapons(weapons);
-    if (weapons.size() == 0) return;
-
-    // Outside risks the main (melee) weapon; inside risks the secondary
-    // (crossbow/sidearm) weapon.
-    bool indoors = (target->isIndoors().getBuilding() != NULL);
-    Item* candidate = NULL;
-    for (int i = 0; i < (int)weapons.size(); ++i) {
-        Item* w = weapons[i];
-        if (w == NULL) continue;
-        bool isCrossbowWeapon = (w->isCrossbow() != NULL);
-        if (indoors == isCrossbowWeapon) { candidate = w; break; }
-    }
+    // Drop whatever they were actually fighting with, rather than guessing
+    // "main vs. secondary" from indoors/outdoors + isCrossbow() — that
+    // heuristic assumed crossbows sit in a secondary/sidearm slot, but they
+    // don't, they're a primary weapon slot like melee. getCurrentWeapon() is
+    // whatever's actively equipped for combat, melee or ranged, so it's both
+    // simpler and correct without needing to know anything about slots.
+    Weapon* candidate = target->getCurrentWeapon();
     if (candidate == NULL) return;
+    // Unarmed characters still return a non-NULL getCurrentWeapon() — a
+    // synthetic "FISTS" placeholder representing bare-handed combat, not a
+    // real inventory item. Live testing surfaced KODROP rolls targeting it;
+    // it hadn't actually succeeded yet, but unequipItem/dropItem on a
+    // non-real item is exactly the kind of thing that goes wrong in
+    // unpredictable ways, so it's excluded outright rather than waiting to
+    // find out what breaks.
+    if (candidate->displayName == "FISTS") return;
 
     CharStats* stats = target->getStats();
     int chance = GetKODropChance(stats);
     int roll = rand() % 100;
     DebugLog("Disarm:KODROP target='" + target->displayName + "'" +
-             " indoors=" + std::string(indoors ? "true" : "false") +
              " weapon='" + candidate->displayName + "'" +
              " chance=" + std::to_string((long long)chance) + " roll=" + std::to_string((long long)roll));
     if (roll >= chance) return;
+
+    Inventory* inv = target->getInventory();
+    if (inv == NULL) return;
 
     // Same drop pattern DisarmCharacter already uses (unequip melee before
     // dropping; crossbows skip unequipItem and instead get the same
@@ -889,6 +966,7 @@ static void ProcessKickQueue()
         if (flen > 0.0001f) { fx /= flen; fz /= flen; }
         else { fx = 0.0f; fz = 1.0f; }
 
+
         // deactivate()+activate() (previous attempt) DID finally move the
         // rendered mesh — a real improvement — but it used dynamicPhysics=
         // true, which spawns the item as a live, falling/tumbling physics
@@ -1068,6 +1146,40 @@ static void ProcessCrossbowEntityFix()
     }
 }
 
+// Step 1 of 2 on "should MA-strong characters even bother rearming": if
+// their Martial Arts skill already beats their general melee-attack skill,
+// they're not actually worse off unarmed, so there's no point fighting the
+// AI to force a weapon on them. Step 2 (once no longer under threat, rearm
+// anyway even if MA is stronger — a weapon still generally beats fists) still
+// needs a working, tested "no longer in danger" check before it's safe to
+// add; until then this just means MA-strong characters are skipped rather
+// than eventually rearmed once safe.
+static bool IsBetterArmedThanUnarmed(Character* c)
+{
+    CharStats* stats = c->getStats();
+    if (stats == NULL) return true; // no stats data — default to the prior always-rearm behavior
+    return stats->getStatRef(STAT_MELEE_ATTACK) > stats->getStatRef(STAT_MARTIALARTS);
+}
+
+// Reissuing FIND_WEAPON every 500ms was steamrolling goals that are more
+// urgent than getting a weapon back — Medic (treating a wound, possibly
+// their own) and Protect Close Allies chief among them, confirmed via real
+// names/timestamps in Disarm_Dev where these kept getting overridden despite
+// clearly mattering more in the moment. Don't force a rearm while a
+// character is doing something that represents an active threat or an
+// active rescue/treatment — only once they're doing something genuinely
+// idle (Aimless, Patrolling, Following Leader, etc.) do we step in.
+static bool IsHigherPriorityThanRearm(const std::string& goal)
+{
+    return goal == "Medic" ||
+           goal == "Fixing Legs" ||
+           goal == "Protect close allies" ||
+           goal == "Attacking others" ||
+           goal == "Attacking enemies" ||
+           goal == "Self preservation" ||
+           goal == "Find and rescue";
+}
+
 // ============================================================================
 // REARM QUEUE — force the native FIND_WEAPON order for characters we
 // disarmed, instead of leaving it to vanilla's own inconsistent AI goal
@@ -1085,18 +1197,165 @@ static void ProcessRearmQueue()
             g_rearmCandidates.erase(g_rearmCandidates.begin() + i);
             continue;
         }
-        // Only push the order while actually fighting — an unarmed
-        // character who's disengaged has no urgent need to go fetch a
-        // weapon, and forcing it outside combat would just look strange
-        // (walking off mid-conversation, etc). Re-issued periodically
+        // Originally gated on isInCombatMode(true, true) — confirmed via log
+        // (zero REARMDIAG hits across dozens of real KO drops) that this
+        // condition was essentially never true for a character who just
+        // regained consciousness after being KO'd and disarmed: they have to
+        // wake up first, and by then the specific fight that KO'd them may
+        // already be over, so they never register as "actively fighting"
+        // again within the window. Relaxed to simply conscious and alive —
+        // matches the actual intent (help them recover a weapon at all)
+        // better than requiring an active exchange. Re-issued periodically
         // rather than every frame so it doesn't fight the character's own
         // in-progress pathing by resetting the order 60x/sec.
-        if (c->isInCombatMode(true, true) && (now - rc.lastOrderMs) >= DISARM_REARM_RETRY_MS) {
-            c->addOrder(NULL, FIND_WEAPON, NULL, false, false, c->getPosition());
+        bool readyToRetry = !c->isDown() && !c->isDead() && (now - rc.lastOrderMs) >= DISARM_REARM_RETRY_MS;
+        if (readyToRetry && !IsBetterArmedThanUnarmed(c)) {
             rc.lastOrderMs = now;
-            DebugLog("Disarm:REARMDIAG forcing FIND_WEAPON for '" + c->displayName + "'");
+            DebugLog("Disarm:REARMDIAG skipping forced rearm for '" + c->displayName + "' — Martial Arts is their stronger skill");
+        } else if (readyToRetry) {
+            AI* ai = c->getAI();
+            AITaskSytem* taskSys = (ai != NULL) ? ai->getTaskSystem() : NULL;
+            std::string goalStr = (taskSys != NULL) ? taskSys->getCurrentGoalString() : "<no task system>";
+
+            if (goalStr == "Finding weapon") {
+                // Already in control — reissuing here would restart the
+                // search-path-pickup sequence from scratch rather than let it
+                // finish. Live testing at a 500ms unconditional retry showed
+                // characters stuck on "Finding weapon" for 16+ seconds
+                // straight without ever actually rearming, because
+                // forceOrderInsert resets progress even when nothing has
+                // actually taken the goal away. Only re-force when something
+                // else has genuinely usurped it.
+                rc.lastOrderMs = now;
+            } else if (IsHigherPriorityThanRearm(goalStr) && (now - rc.addedMs) < DISARM_REARM_DEFER_CAP_MS) {
+                // Deferring has no natural expiry of its own — if Medic or
+                // Protect Close Allies ever turns out to be a character's
+                // persistent resting state rather than a real transient
+                // emergency, this would otherwise defer forever and never
+                // once attempt a rearm, which is exactly what "stands there
+                // for hours" would look like. Capped from when they were
+                // first queued, not from when deferring started, so it can't
+                // be reset indefinitely by the goal flickering.
+                rc.lastOrderMs = now;
+                DebugLog("Disarm:REARMDIAG deferring forced rearm for '" + c->displayName +
+                         "' — currentGoal=" + goalStr + " outranks getting a weapon right now");
+            } else {
+                // c->addOrder(...) just adds FIND_WEAPON as one more candidate
+                // Tasker into the character's own scored goal list — live
+                // testing showed it losing every time to their faction AI's
+                // own goals (characters went straight to Patrolling / Follow
+                // Leader instead of rearming). AI::forceOrderInsert goes
+                // through the AI task system directly and, per its name, is
+                // meant to push a task in ahead of the normal GOAP scoring
+                // rather than just queueing another option for it to weigh —
+                // that's the actual mechanism being tested here.
+                std::string goalBefore = goalStr;
+                if (ai != NULL) {
+                    ai->forceOrderInsert(FIND_WEAPON);
+                } else {
+                    c->addOrder(NULL, FIND_WEAPON, NULL, false, false, c->getPosition());
+                }
+                rc.lastOrderMs = now;
+
+                // Re-read after forcing, not before — logging the pre-force
+                // goal here would only ever confirm why we decided to force
+                // (never "Finding weapon", by definition of reaching this
+                // branch), not whether the force actually won.
+                std::string goalAfter = (taskSys != NULL) ? taskSys->getCurrentGoalString() : "<no task system>";
+                bool hasFindWeaponOrder = (taskSys != NULL) && taskSys->hasPlayerOrder(FIND_WEAPON);
+                DebugLog("Disarm:REARMDIAG forcing FIND_WEAPON for '" + c->displayName +
+                         "' goalBefore=" + goalBefore + " goalAfter=" + goalAfter +
+                         " hasPlayerOrder=" + (hasFindWeaponOrder ? "1" : "0"));
+            }
+        } else if ((now - rc.lastDiagMs) >= DISARM_REARM_DIAG_MS) {
+            // Timeline-only log, independent of the reissue gate above, so we
+            // can see the goal transition play out second-by-second (e.g. how
+            // long a forced FIND_WEAPON goal survives before the character's
+            // own faction AI overrides it with Patrol/Follow Leader again).
+            rc.lastDiagMs = now;
+            AI* ai = c->getAI();
+            AITaskSytem* taskSys = (ai != NULL) ? ai->getTaskSystem() : NULL;
+            std::string goalStr = (taskSys != NULL) ? taskSys->getCurrentGoalString() : "<no task system>";
+            DebugLog("Disarm:REARMDIAG '" + c->displayName + "' isDown=" +
+                     (c->isDown() ? "1" : "0") + " currentGoal=" + goalStr);
         }
         ++i;
+    }
+}
+
+// ============================================================================
+// VICINITY STATE WATCHER (debug only) — logs a line every time ANY character
+// within DISARM_VICINITY_DEBUG_RADIUS of the camera changes isDown/isDead/
+// hasWeapon/currentGoal, not just characters we've queued for rearm. This is
+// broader than REARMDIAG on purpose: it can catch a character never even
+// making it into our rearm queue, an unrelated goal taking over, or a stuck
+// GOAP state — the kinds of thing a rearm-queue-only log can't see. OFF by
+// default and toggled with Scroll Lock, since walking every nearby character every
+// frame and logging on every change will flood the log fast, as intended for
+// this specific investigation.
+// ============================================================================
+static bool g_vicinityDebugEnabled  = false;
+static bool g_vicinityDebugKeyWasDown = false;
+#define DISARM_VICINITY_DEBUG_RADIUS 30.0f
+
+struct VicinityCharState {
+    bool isDown;
+    bool isDead;
+    bool hasWeapon;
+    std::string goal;
+};
+static ogre_unordered_map<Character*, VicinityCharState>::type g_vicinityStates;
+
+static void ProcessVicinityDebug(GameWorld* world)
+{
+    bool keyDown = (GetAsyncKeyState(VK_SCROLL) & 0x8000) != 0;
+    if (keyDown && !g_vicinityDebugKeyWasDown) {
+        g_vicinityDebugEnabled = !g_vicinityDebugEnabled;
+        DebugLog(std::string("Disarm:VICDEBUG ") + (g_vicinityDebugEnabled ? "enabled (Scroll Lock to disable)" : "disabled"));
+        g_vicinityStates.clear();
+    }
+    g_vicinityDebugKeyWasDown = keyDown;
+
+    if (!g_vicinityDebugEnabled || world == NULL) return;
+
+    Ogre::Vector3 camPos = world->getCameraPos();
+
+    // getCharacterUpdateList() only contains characters Kenshi's own AI is
+    // actively thinking about right now, not everyone physically nearby —
+    // live testing showed it only ever surfacing one or two characters even
+    // mid-fight. getCharactersWithinSphere is the real spatial query used
+    // for perception/proximity elsewhere in the engine, so it actually
+    // returns everyone in range regardless of their current AI activity.
+    lektor<RootObject*> nearby;
+    world->getCharactersWithinSphere(nearby, camPos, DISARM_VICINITY_DEBUG_RADIUS,
+                                      DISARM_VICINITY_DEBUG_RADIUS, DISARM_VICINITY_DEBUG_RADIUS,
+                                      999, 999, NULL);
+    for (uint32_t idx = 0; idx < nearby.size(); ++idx) {
+        Character* c = hand(nearby[idx]).getCharacter();
+        if (c == NULL) continue;
+
+        VicinityCharState cur;
+        cur.isDown    = c->isDown();
+        cur.isDead    = c->isDead();
+        cur.hasWeapon = (c->getCurrentWeapon() != NULL);
+        AI* ai = c->getAI();
+        AITaskSytem* taskSys = (ai != NULL) ? ai->getTaskSystem() : NULL;
+        cur.goal = (taskSys != NULL) ? taskSys->getCurrentGoalString() : "<no task system>";
+
+        ogre_unordered_map<Character*, VicinityCharState>::type::iterator found = g_vicinityStates.find(c);
+        bool changed = (found == g_vicinityStates.end()) ||
+                       found->second.isDown    != cur.isDown ||
+                       found->second.isDead    != cur.isDead ||
+                       found->second.hasWeapon != cur.hasWeapon ||
+                       found->second.goal      != cur.goal;
+        if (changed) {
+            DebugLog("Disarm:VICDEBUG '" + c->displayName + "'" +
+                     " isDown=" + (cur.isDown ? "1" : "0") +
+                     " isDead=" + (cur.isDead ? "1" : "0") +
+                     " hasWeapon=" + (cur.hasWeapon ? "1" : "0") +
+                     " goal=" + cur.goal);
+            g_vicinityStates[c] = cur;
+        }
     }
 }
 
@@ -1105,14 +1364,12 @@ static void ProcessRearmQueue()
 // ============================================================================
 void (*GameWorld_mainLoop_orig)(GameWorld*, float);
 
-static void PollForLootWindowKick(); // forward decl, defined in KICK VIA LOOT WINDOW section below
-
 void GameWorld_mainLoop_hook(GameWorld* thisptr, float time)
 {
     ProcessDisarmQueue();
     ProcessKickQueue();
     ProcessRearmQueue();
-    PollForLootWindowKick();
+    ProcessVicinityDebug(thisptr);
     GameWorld_mainLoop_orig(thisptr, time);
     EnsureDisarmRowSize();
     ProcessCrossbowEntityFix();
@@ -1154,6 +1411,11 @@ void OnDisarmClicked(MyGUI::WidgetPtr sender, int left, int top, MyGUI::MouseBut
         if (actor == NULL) actor = ou->player->getAnyPlayerCharacter();
     }
     if (actor == NULL) return;
+    // A pet/pack beast can end up as the selected character just like any
+    // other squad member — animals have no business sneaking up and
+    // disarming someone, confirmed via real testing (the player's own dog
+    // was doing this).
+    if (actor->isAnimal() != NULL) return;
 
     if (g_activeMenu != NULL && ContextMenu_show_orig != NULL) {
         CleanupCustomUI();
@@ -1192,6 +1454,7 @@ void OnKickClicked(MyGUI::WidgetPtr sender, int left, int top, MyGUI::MouseButto
         if (actor == NULL) actor = ou->player->getAnyPlayerCharacter();
     }
     if (actor == NULL) return;
+    if (actor->isAnimal() != NULL) return; // same as Disarm — no business kicking a weapon around either
 
     if (g_activeMenu != NULL && ContextMenu_show_orig != NULL) {
         CleanupCustomUI();
@@ -1203,7 +1466,14 @@ void OnKickClicked(MyGUI::WidgetPtr sender, int left, int top, MyGUI::MouseButto
     g_queuedKickActor   = actor;
     g_queuedKickItem    = item->getHandle();
     actor->clearAllAIGoals();
-    actor->addOrder(NULL, MOVE_CUS_ORDERED, NULL, false, false, item->getPosition());
+    // clearAllAIGoals() only clears the internal GOAP goal-scoring candidates
+    // (see AITaskSytem::goals[] in AITaskSystem.h) — it doesn't touch an
+    // already-in-progress player order like Medic/First Aid, which lives in
+    // a separate orders queue. That's why Kick wasn't interrupting it: the
+    // move order was being appended after the medic order instead of
+    // replacing it. Passing clear=true here (previously false, matching
+    // every other addOrder call in this file) actually flushes that queue.
+    actor->addOrder(NULL, MOVE_CUS_ORDERED, NULL, false, true, item->getPosition());
 
     DebugLog("Disarm:queuing kick approach to item");
 }
@@ -1230,6 +1500,7 @@ void OnKickClicked(MyGUI::WidgetPtr sender, int left, int top, MyGUI::MouseButto
 static MyGUI::Widget*  g_kickPromptWindow = NULL;
 static MyGUI::TextBox* g_kickPromptTitle  = NULL;
 static MyGUI::Button*  g_kickPromptPickupBtn = NULL;
+static MyGUI::Button*  g_kickPromptKickBtn   = NULL;
 static MyGUI::Colour   g_kickPromptPickupDefaultColour(1.0f, 1.0f, 1.0f);
 
 // Defined further down (near the other PlayerInterface hooks); forward-
@@ -1314,6 +1585,7 @@ static void ShowKickPrompt(Item* item, bool isSteal)
         kickBtn->setTextAlign(MyGUI::Align::Center);
         kickBtn->setNeedMouseFocus(true);
         kickBtn->eventMouseButtonReleased += MyGUI::newDelegate(OnKickPromptConfirmClicked);
+        g_kickPromptKickBtn = kickBtn;
     }
 
     if (g_kickPromptTitle != NULL) g_kickPromptTitle->setCaption(item->displayName);
@@ -1350,8 +1622,8 @@ static void ShowKickPrompt(Item* item, bool isSteal)
 // loose Item only ever leads to instant pickup or the Loot/Trade window,
 // never this menu, even when called directly with an Item RootObject* (goes
 // through without crashing but produces no usable content, since the native
-// row-population logic has nothing Item-shaped to build from). Kick is only
-// reachable via PollForLootWindowKick (loot-window path) — see that section.
+// row-population logic has nothing Item-shaped to build from). Kick is
+// reachable via the standalone popup instead — see STANDALONE KICK PROMPT.
 void ContextMenu_show_hook(ContextMenu* thisptr, bool on, RootObject* what)
 {
     g_activeMenu = thisptr;
@@ -1395,13 +1667,18 @@ void ContextMenu_show_hook(ContextMenu* thisptr, bool on, RootObject* what)
     }
 
     if (!g_cfg.modEnabled) return;
-    if ((target->isPlayerCharacter() && !DISARM_ALLOW_DISARM_OWN_SQUAD) || target->isDead() || target->isBeingCarried()) return;
+    if ((target->isPlayerCharacter() && !g_cfg.allowDisarmOwnSquad) || target->isDead() || target->isBeingCarried()) return;
+    if (target->isAnimal() != NULL) return; // don't even offer the row on an animal target
 
     Character* actor = NULL;
     if (ou != NULL && ou->player != NULL) {
         actor = ou->player->selectedCharacter.getCharacter();
         if (actor == NULL) actor = ou->player->getAnyPlayerCharacter();
     }
+    // Don't even offer the row if an animal is the one currently selected —
+    // OnDisarmClicked already blocks the action itself, but the menu
+    // shouldn't advertise something that's about to silently no-op.
+    if (actor != NULL && actor->isAnimal() != NULL) return;
 
     bool isDown        = target->isDown();
     bool isSleeping    = IsCharacterSleeping(target);
@@ -1486,38 +1763,25 @@ void ContextMenu_show_hook(ContextMenu* thisptr, bool on, RootObject* what)
     float t = chance / 100.0f;
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
-    // Both paths share the same pure, fully-saturated red anchor at 0%
-    // (1.0, 0, 0) — full brightness, zero blue (blue+red reads as pink),
-    // zero green at the pure-red end (green+red reads as orange). Diagnostic
-    // logging confirmed the previous per-path reds (v1's 0.8-capped red,
-    // vanilla's literal BadBright) were both correct-as-specified but
-    // inherently dim — neither reaches true 1.0 intensity, and red at a
-    // given intensity reads as much dimmer than green at that same
-    // intensity to the human eye, which is why only red looked like an
-    // issue. Each path's green stays exactly as already confirmed correct.
-    MyGUI::Colour percentColour;
-    if (valOverlapsButton) {
-        // Dark UI: same v1 shape, red channel boosted 0.8 -> 1.0. Green
-        // stays at the confirmed-good 0.8 ceiling.
-        if (t <= 0.5f) {
-            float local   = t / 0.5f;
-            percentColour = MyGUI::Colour(1.0f, 0.8f * local, 0.0f);
-        } else {
-            float local   = (t - 0.5f) / 0.5f;
-            percentColour = MyGUI::Colour(1.0f * (1.0f - local), 0.8f, 0.0f);
-        }
-    } else {
-        // Vanilla: pure red -> the confirmed-good brightened green.
-        const float kRedR = 1.0f, kRedG = 0.0f, kRedB = 0.0f;
-        const float kGreenR = 0.03f, kGreenG = 1.0f, kGreenB = 0.0f;       // brightened green
-        float pcR = kRedR + (kGreenR - kRedR) * t;
-        float pcG = kRedG + (kGreenG - kRedG) * t;
-        float pcB = kRedB + (kGreenB - kRedB) * t;
-        if (pcR > 1.0f) pcR = 1.0f;
-        if (pcG > 1.0f) pcG = 1.0f;
-        if (pcB > 1.0f) pcB = 1.0f;
-        percentColour = MyGUI::Colour(pcR, pcG, pcB);
-    }
+    // Both paths target the same native Kenshi red-to-green — the UI skin
+    // only changes layout/positioning, not what color a 100% chance should
+    // actually look like. The Dark UI branch previously capped green at 0.8
+    // based on earlier diagnostic logging, but a fresh real screenshot
+    // (Dark UI confirmed active) showed it visibly dimmer than the native
+    // KIDNAP row right next to it — that earlier "confirmed good" reading
+    // didn't hold up against new evidence, so this now reuses the exact
+    // same brightened-green formula the vanilla branch already uses,
+    // instead of maintaining two different color targets that should never
+    // have differed in the first place.
+    const float kRedR = 1.0f, kRedG = 0.0f, kRedB = 0.0f;
+    const float kGreenR = 0.03f, kGreenG = 1.0f, kGreenB = 0.0f; // brightened green
+    float pcR = kRedR + (kGreenR - kRedR) * t;
+    float pcG = kRedG + (kGreenG - kRedG) * t;
+    float pcB = kRedB + (kGreenB - kRedB) * t;
+    if (pcR > 1.0f) pcR = 1.0f;
+    if (pcG > 1.0f) pcG = 1.0f;
+    if (pcB > 1.0f) pcB = 1.0f;
+    MyGUI::Colour percentColour(pcR, pcG, pcB);
 
     // ---- Determine parent for our buttons ----
     // We add to mMainWidget (NOT optionsList) so the game's rebuild of
@@ -1563,6 +1827,17 @@ void ContextMenu_show_hook(ContextMenu* thisptr, bool on, RootObject* what)
         int pctMargin = (chance == 100) ? DISARM_PCT_RIGHT_MARGIN_100 : DISARM_PCT_RIGHT_MARGIN;
         int pctBoxWidth = btnWidth - pctMargin;
         if (pctBoxWidth < 1) pctBoxWidth = btnWidth;
+        // Reported as visibly shifted left of the native KIDNAP row's own
+        // percentage in a real screenshot (Dark UI confirmed active) —
+        // logging the real numbers here instead of re-guessing pctMargin
+        // blind again.
+        DebugLog("Disarm:PCTPOS btnLeft=" + std::to_string((long long)btnLeft) +
+                 " btnWidth=" + std::to_string((long long)btnWidth) +
+                 " valLeft=" + std::to_string((long long)valLeft) +
+                 " absBtnLeft=" + std::to_string((long long)absBtnLeft) +
+                 " pctMargin=" + std::to_string((long long)pctMargin) +
+                 " pctBoxWidth=" + std::to_string((long long)pctBoxWidth) +
+                 " chance=" + std::to_string((long long)chance));
         MyGUI::TextBox* valText = btnParent->createWidget<MyGUI::TextBox>(
             "Kenshi_TextboxStandardText",
             MyGUI::IntCoord(absBtnLeft, absButtonTop, pctBoxWidth, btnHeight),
@@ -1612,105 +1887,6 @@ void ContextMenu_show_hook(ContextMenu* thisptr, bool on, RootObject* what)
 }
 
 // ============================================================================
-// KICK VIA LOOT WINDOW
-// ============================================================================
-// Hooking ForgottenGUI::showTradeWindow was a dead end — confirmed via
-// unconditional logging that it never fires for a standalone loose item at
-// all. Re-reading WASDCombatPlugin's source more carefully explains why:
-// their own comment says showTradeWindow only covers the "trade" path, and
-// there's a separate "non-trade path such as showInventoryNPC" for other
-// cases. Their ACTUALLY reliable detection — the one that produces the
-// loot_ui_open_suspend_vmode messages we saw in the log — is a per-frame
-// POLL of ForgottenGUI::isAnyInventoryWindowOpen(), not any single hook.
-// So: poll the same way, and when a window is open, scan the live
-// hand->InventoryGUI* map (inventoryWindowsOpen) directly for a loose weapon.
-static bool g_kickWindowHandled = false; // avoid re-scanning every frame while the same window stays open
-
-static void PollForLootWindowKick()
-{
-    // Throttled heartbeat (~once/sec) proving this function is actually being
-    // called at all and showing the raw state each time — every previous
-    // attempt failed on a *silent* early-return, so nothing here is silent.
-    static DWORD s_lastHeartbeatMs = 0;
-    DWORD nowMs = GetTickCount();
-    bool doHeartbeat = (nowMs - s_lastHeartbeatMs > 1000);
-
-    if (!g_cfg.modEnabled) {
-        if (doHeartbeat) { DebugLog("Disarm:KICKDIAG5 poll tick: modEnabled=false"); s_lastHeartbeatMs = nowMs; }
-        return;
-    }
-    if (gui == NULL) {
-        if (doHeartbeat) { DebugLog("Disarm:KICKDIAG5 poll tick: gui=NULL"); s_lastHeartbeatMs = nowMs; }
-        return;
-    }
-
-    bool anyOpen = gui->isAnyInventoryWindowOpen();
-    if (doHeartbeat) {
-        DebugLog("Disarm:KICKDIAG5 poll tick: anyOpen=" + std::string(anyOpen ? "yes" : "no") +
-                 " numOpen=" + std::to_string((long long)gui->getNumOpenInventoryWindows()) +
-                 " mapSize=" + std::to_string((long long)gui->inventoryWindowsOpen.size()));
-        s_lastHeartbeatMs = nowMs;
-    }
-    if (!anyOpen) { g_kickWindowHandled = false; return; }
-    if (g_kickWindowHandled) return;
-    g_kickWindowHandled = true;
-
-    DebugLog("Disarm:KICKDIAG5 window newly open, scanning " +
-             std::to_string((long long)gui->inventoryWindowsOpen.size()) + " map entries");
-
-    for (ogre_unordered_map<hand, InventoryGUI*>::type::iterator it = gui->inventoryWindowsOpen.begin();
-         it != gui->inventoryWindowsOpen.end(); ++it) {
-        const hand&   h      = it->first;
-        InventoryGUI* invGui = it->second;
-        DebugLog("Disarm:KICKDIAG5 map entry handType=" + std::to_string((long long)h.type) +
-                 " handStr=" + h.toString() +
-                 " invGuiValid=" + (invGui != NULL ? "yes" : "no") +
-                 " winValid=" + ((invGui != NULL && invGui->win != NULL) ? "yes" : "no") +
-                 " getItem=" + (h.getItem() != NULL ? "yes" : "no") +
-                 " getCharacter=" + (h.getCharacter() != NULL ? "yes" : "no") +
-                 " getBuilding=" + (h.getBuilding() != NULL ? "yes" : "no"));
-        if (invGui == NULL || invGui->win == NULL) continue;
-
-        // The map key hand isn't the item itself — confirmed via KICKDIAG5
-        // (getItem=no, getCharacter=yes) that a loose-item pile is
-        // represented as a virtual character-type container. The actual
-        // item(s) live inside that container's own Inventory instead.
-        Inventory* inv = invGui->getInventory();
-        if (inv == NULL) {
-            DebugLog("Disarm:KICKDIAG5 window has NULL inventory");
-            continue;
-        }
-        const lektor<Item*>& allItems = inv->getAllItems();
-        Item* item = NULL;
-        for (int ii = 0; ii < (int)allItems.size(); ++ii) {
-            Item* cand = allItems[ii];
-            if (cand == NULL) continue;
-            bool isWpn     = (cand->isWeapon() != NULL);
-            bool equipped  = cand->isEquipped;
-            DebugLog("Disarm:KICKDIAG5 inventory item '" + cand->displayName + "'"
-                     " isWeapon=" + (isWpn ? "yes" : "no") +
-                     " isEquipped=" + (equipped ? "yes" : "no"));
-            if (isWpn && !equipped) { item = cand; break; }
-        }
-        if (item == NULL) continue;
-
-        if (invGui->win->findWidget("DisarmKickBtnInv") != NULL) continue;
-
-        MyGUI::Button* btn = invGui->win->createWidgetReal<MyGUI::Button>(
-            "Kenshi_Button1", 0.02f, 0.02f, 0.2f, 0.06f,
-            MyGUI::Align::Top | MyGUI::Align::Left, "DisarmKickBtnInv");
-        if (btn == NULL) continue;
-        btn->setCaption("Kick");
-        btn->setTextAlign(MyGUI::Align::Center);
-        btn->setNeedMouseFocus(true);
-        btn->eventMouseButtonReleased += MyGUI::newDelegate(OnKickClicked);
-        g_kickTarget = item->getHandle();
-
-        DebugLog("Disarm:Injected kick button into polled loot window for '" + item->displayName + "'");
-    }
-}
-
-// ============================================================================
 // SHIFT+RIGHT-CLICK DETECTION FOR THE KICK PROMPT
 // ============================================================================
 // An earlier attempt used this exact same detection (playerControl's
@@ -1729,13 +1905,51 @@ static void PollForLootWindowKick()
 // frame AFTER the click (confirmed via log), too late to read directly
 // inside playerControl — so it's cached continuously here instead.
 static RootObject* g_lastHoveredTarget = NULL;
+// True when g_lastHoveredTarget was most recently set by itemSelected
+// (label hover) rather than mouseScan (3D-model raycast) — see the trigger
+// check below for why this matters.
+static bool  g_lastHoverFromItemSelected = false;
+// itemSelected fires every single frame while genuinely hovering (confirmed
+// earlier this session) but never fires a "you stopped hovering" signal —
+// unlike mouseRightTarget, there's no way to tell it just went stale.
+// Without an expiry, the Kick popup could trigger from a leftover
+// itemSelected hit for an item the mouse left long ago (confirmed bug: the
+// menu opening "anywhere on the ground"). Recency is used as the proxy for
+// "still hovering" instead.
+static DWORD g_lastItemSelectedMs = 0;
+#define DISARM_ITEM_SELECTED_STALE_MS 200
 
 void (*PlayerInterface_mouseScan_orig)(PlayerInterface*) = NULL;
 void PlayerInterface_mouseScan_hook(PlayerInterface* thisptr)
 {
     PlayerInterface_mouseScan_orig(thisptr);
     if (thisptr == NULL) return;
-    if (thisptr->mouseRightTarget != NULL) g_lastHoveredTarget = thisptr->mouseRightTarget;
+    if (thisptr->mouseRightTarget != NULL) {
+        g_lastHoveredTarget = thisptr->mouseRightTarget;
+        g_lastHoverFromItemSelected = false;
+    }
+}
+
+// mouseScan only catches the 3D-model raycast — hovering just the floating
+// name label (no clear line to the model itself) never populates
+// mouseRightTarget, making the Kick popup hard to trigger on small/thin
+// weapons where the label is an easier target than the model. itemSelected
+// fires on mere hover too (confirmed earlier this session) and is very
+// likely what the native pickup cursor/label-click path itself uses to
+// resolve "what item is this", since a plain click on a label alone already
+// triggers native pickup. An earlier attempt to force UI open from inside
+// this hook caused a runaway loop — but that risk was from *acting* every
+// hover frame, not from reading. Passively caching here, the same way
+// mouseScan already does, carries none of that risk.
+void (*PlayerInterface_itemSelected_orig)(PlayerInterface*, Item*) = NULL;
+void PlayerInterface_itemSelected_hook(PlayerInterface* thisptr, Item* item)
+{
+    PlayerInterface_itemSelected_orig(thisptr, item);
+    if (item != NULL) {
+        g_lastHoveredTarget = item;
+        g_lastHoverFromItemSelected = true;
+        g_lastItemSelectedMs = GetTickCount();
+    }
 }
 
 // Right-click-and-hold (no Shift needed) also triggers the prompt, once held
@@ -1744,7 +1958,7 @@ void PlayerInterface_mouseScan_hook(PlayerInterface* thisptr)
 // THIS press (checked every frame while still held, not just once) and
 // resets on release/new-press, so a genuine quick tap still picks up
 // normally — only a hold long enough to cross the threshold suppresses it.
-#define DISARM_KICK_HOLD_MS 350
+#define DISARM_KICK_HOLD_MS 150
 static DWORD g_rightHoldStartMs  = 0;
 static bool  g_rightHoldTriggered = false;
 
@@ -1798,6 +2012,23 @@ void PlayerInterface_playerControl_hook(PlayerInterface* thisptr, InputHandler& 
             (gui == NULL || !gui->widgetHasMouse(g_kickPromptWindow))) {
             CloseKickPrompt();
         }
+
+        // The popup is opened by holding right-click, so the natural
+        // gesture is press-hold, drag onto a button, release — same as
+        // Kenshi's own native context menu. Handle the release explicitly:
+        // landing on a button acts as clicking it, landing anywhere else
+        // (blank popup space, or outside entirely) dismisses instead of
+        // leaving the popup sitting open waiting for a click that may never
+        // come.
+        if (thisptr->mRightUp && g_kickPromptWindow->getVisible()) {
+            if (gui != NULL && g_kickPromptPickupBtn != NULL && gui->widgetHasMouse(g_kickPromptPickupBtn)) {
+                OnKickPromptPickupClicked(g_kickPromptPickupBtn, 0, 0, MyGUI::MouseButton::Right);
+            } else if (gui != NULL && g_kickPromptKickBtn != NULL && gui->widgetHasMouse(g_kickPromptKickBtn)) {
+                OnKickPromptConfirmClicked(g_kickPromptKickBtn, 0, 0, MyGUI::MouseButton::Right);
+            } else {
+                CloseKickPrompt();
+            }
+        }
     }
 
     if (!g_cfg.modEnabled || !g_cfg.kickEnabled) return;
@@ -1820,11 +2051,26 @@ void PlayerInterface_playerControl_hook(PlayerInterface* thisptr, InputHandler& 
     // only PICKUP_ITEM_CURSOR was accepted here, so hovering a stealable
     // item never triggered the prompt at all.
     bool isSteal = (gui != NULL && gui->currentCursor == STEAL_CURSOR);
-    if (gui == NULL || (gui->currentCursor != PICKUP_ITEM_CURSOR && !isSteal)) return;
+    bool cursorSaysPickup = (gui != NULL && (gui->currentCursor == PICKUP_ITEM_CURSOR || isSteal));
+    // The OS cursor icon appears to be driven by the same 3D-model raycast
+    // as mouseScan, not by itemSelected — hovering only the label likely
+    // never flips the cursor to the pickup icon at all, which would silently
+    // reject every label-only hover here even though itemSelected already
+    // told us the item is genuinely valid. itemSelected only ever receives a
+    // real Item*, so trust it on its own for that case instead of also
+    // requiring a cursor state it may never reach.
+    bool itemSelectedFresh = g_lastHoverFromItemSelected &&
+        (GetTickCount() - g_lastItemSelectedMs) <= DISARM_ITEM_SELECTED_STALE_MS;
+    if (!cursorSaysPickup && !itemSelectedFresh) return;
 
     hand h(g_lastHoveredTarget);
     Item* item = h.getItem();
     if (item == NULL) return;
+
+    if (!cursorSaysPickup) {
+        DebugLog("Disarm:LABELDIAG triggered via itemSelected fallback (cursor not pickup/steal) for '" +
+                 item->displayName + "'");
+    }
 
     bool isWpn    = (item->isWeapon() != NULL);
     bool onGround = item->onGround();
@@ -1840,6 +2086,25 @@ void PlayerInterface_addOrderSelectedCharacters_hook(
     PlayerInterface* thisptr, Building* destinationIndoors, TaskType task,
     RootObject* subject, bool shift, bool addDontClear, const Ogre::Vector3& location)
 {
+    // While the Kick popup is open, suppress any order a click would
+    // otherwise issue — matches how the native context menu holds focus: a
+    // click interacts with (or dismisses) the menu, it never ALSO
+    // simultaneously queues a movement/attack order to the world underneath
+    // it. The popup's own click-away/release handling (in playerControl_
+    // hook) still runs afterward and reacts to the same click normally.
+    if (g_kickPromptWindow != NULL && g_kickPromptWindow->getVisible()) {
+        // This fires far more often than "one click" while the popup is up
+        // (flooded the log) — throttled to a heartbeat instead of logging
+        // every single suppressed call.
+        static DWORD s_lastSuppressLogMs = 0;
+        DWORD nowMs = GetTickCount();
+        if (nowMs - s_lastSuppressLogMs > 1000) {
+            DebugLog("Disarm:suppressed order-issuing while Kick menu is open");
+            s_lastSuppressLogMs = nowMs;
+        }
+        return;
+    }
+
     PlayerInterface_addOrderSelectedCharacters_orig(
         thisptr, destinationIndoors, task, subject, shift, addDontClear, location);
 
@@ -1909,12 +2174,26 @@ void Item_itemEntityCreated_hook(Item* thisptr, Ogre::Entity* ent)
 // trampoline (the vtable-thunk-vs-GetRealAddress issue established earlier
 // with Crossbow's own equip callback above) — calling GetRealAddress on the
 // virtual overload directly would hit an assertion.
+//
+// ProneState has three distinct "down" states — PS_KO, PS_PLAYING_DEAD, and
+// PS_CRIPPLED — not just PS_KO. Live testing (Disarm_Dev tracking a 13-person
+// battle) showed zero Disarm:KODROP lines despite 13 characters going down,
+// because this hook only ever fired on a literal transition into PS_KO;
+// characters that instead went down via PS_PLAYING_DEAD or PS_CRIPPLED (both
+// common outcomes in a mass fight) were silently skipped entirely. Treating
+// all three as "down" here matches how isDown() and the rest of this file
+// already treat them.
+static bool IsProneStateDown(ProneState p)
+{
+    return p == PS_KO || p == PS_PLAYING_DEAD || p == PS_CRIPPLED;
+}
+
 void (*Character_setProneState_orig)(Character*, ProneState) = NULL;
 void Character_setProneState_hook(Character* thisptr, ProneState p)
 {
-    bool wasKO = (thisptr != NULL && thisptr->getProneState() == PS_KO);
+    bool wasDown = (thisptr != NULL && IsProneStateDown(thisptr->getProneState()));
     Character_setProneState_orig(thisptr, p);
-    if (thisptr != NULL && p == PS_KO && !wasKO) {
+    if (thisptr != NULL && IsProneStateDown(p) && !wasDown) {
         TryDropWeaponOnKO(thisptr);
     }
 }
@@ -2016,13 +2295,17 @@ void OptionsWindow_create_hook(OptionsWindow* thisptr)
     // top of the file) rather than player-facing options.
     g_disarmPanel->setLineCheckbox("Enable Disarm", &g_cfg.modEnabled, category);
     g_disarmPanel->setLineSliderEditable("Chance Multiplier", category, true, 0.1f, 3.0f, &g_cfg.chanceMultiplier);
-    g_disarmPanel->setLineCheckbox("Allow Stolen Flag", &g_cfg.allowStolenFlag, category);
     g_disarmPanel->setLineCheckbox("Destroy Instead Of Drop", &g_cfg.destroyInsteadOfDrop, category);
     g_disarmPanel->setLineCheckbox("Enable Kick", &g_cfg.kickEnabled, category);
     g_disarmPanel->setLineSliderEditable("Kick Distance", category, true, 2.0f, 40.0f, &g_cfg.kickDistance);
-    g_disarmPanel->setLineCheckbox("Allow AI Rearm", &g_cfg.allowAIRearm, category);
     g_disarmPanel->setLineCheckbox("Enable KO Weapon Drop", &g_cfg.koDropEnabled, category);
     g_disarmPanel->setLineSliderEditable("KO Drop Chance Multiplier", category, true, 0.1f, 3.0f, &g_cfg.koDropChanceMultiplier);
+    // All "Allow" toggles grouped at the bottom, with the experimental one
+    // last of all — defaulted off; live testing showed disarmed NPCs
+    // frequently not reliably picking a weapon back up even with this on.
+    g_disarmPanel->setLineCheckbox("Allow Stolen Flag", &g_cfg.allowStolenFlag, category);
+    g_disarmPanel->setLineCheckbox("Allow On Own Squad", &g_cfg.allowDisarmOwnSquad, category);
+    g_disarmPanel->setLineCheckbox("Allow AI Rearm (Beta)", &g_cfg.allowAIRearm, category);
 
     // A freshly inserted tab defaults to visible, so its content renders on
     // top of whatever tab is actually selected (this was the "menus over
@@ -2080,10 +2363,6 @@ __declspec(dllexport) void startPlugin()
             KenshiLib::GetRealAddress(&OptionsWindow::saveOptions),
             &OptionsWindow_saveOptions_hook, &OptionsWindow_saveOptions_orig))
         ErrorLog("Disarm:options window saveOptions hook failed");
-    // No hook needed for Kick's loot-window button: it's injected by polling
-    // ForgottenGUI::isAnyInventoryWindowOpen() from GameWorld_mainLoop_hook
-    // (see PollForLootWindowKick), the same reliable detection mechanism
-    // WASDCombatPlugin itself uses (confirmed via its own source).
     if (KenshiLib::SUCCESS != KenshiLib::AddHook(
             KenshiLib::GetRealAddress(&PlayerInterface::playerControl),
             &PlayerInterface_playerControl_hook, &PlayerInterface_playerControl_orig))
@@ -2092,6 +2371,10 @@ __declspec(dllexport) void startPlugin()
             KenshiLib::GetRealAddress(&PlayerInterface::mouseScan),
             &PlayerInterface_mouseScan_hook, &PlayerInterface_mouseScan_orig))
         ErrorLog("Disarm:mouseScan hook failed");
+    if (KenshiLib::SUCCESS != KenshiLib::AddHook(
+            KenshiLib::GetRealAddress(&PlayerInterface::itemSelected),
+            &PlayerInterface_itemSelected_hook, &PlayerInterface_itemSelected_orig))
+        ErrorLog("Disarm:itemSelected hook failed");
     if (KenshiLib::SUCCESS != KenshiLib::AddHook(
             KenshiLib::GetRealAddress(&PlayerInterface::pickupItem),
             &PlayerInterface_pickupItem_hook, &PlayerInterface_pickupItem_orig))

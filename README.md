@@ -1,70 +1,64 @@
-# DisarmTool
+# Disarm
 
-A KenshiLib / RE_Kenshi plugin that strips the equipped weapon(s) off the
-selected character and drops them on the ground in one keypress — so you can
-disarm a downed enemy without the manual loot → grab weapon → drop dance.
+A native code plugin for Kenshi, built on RE_Kenshi and KenshiLib by BFrizzleFoShizzle.
 
-By default it acts on the character you've clicked (and any multi-selected
-units), **non-player characters only**, and **drops** the weapons on the ground.
+Disarm lets you take a weapon off a downed, sleeping, or unaware enemy without the vanilla loot into inventory then drop it back out routine. Right click a valid target, select Disarm, and the weapon drops straight to the ground. Doing this is not treated as stealing.
 
-## Default controls
+## Features
 
-- **F10** — disarm the current selection.
-- A small draggable **"Disarm Tool"** window with a *Disarm selected* button
-  also appears (a guaranteed-safe trigger). Disable it once you trust the
-  hotkey by setting `ENABLE_BUTTON 0`.
+**Disarm**
+Right click a downed, sleeping, or unaware enemy while sneaking. A Disarm row appears in the context menu with your success chance, based on your Thievery and Stealth skills against the target. Success trains your skill and drops the weapon with no theft flag. Failure wakes the target and marks you as a thief, same as getting caught stealing.
 
-## Configuration
+**Kick**
+Right click, or hold right click, a loose weapon on the ground to open a small menu with two options: Pickup, or Kick it further away. Kick distance is randomized and will not clip through walls or floors.
 
-All toggles are `#define`s at the top of `DisarmTool.cpp`:
+**Knockout Weapon Drop**
+Knocked out characters have a chance to drop whatever weapon they were actually wielding. Higher Strength and Athletics make this less likely. This is on by default and applies to any character in the game, not just ones you personally knock out.
 
-| Define | Default | Meaning |
+**AI Rearming (Beta)**
+Characters you have disarmed will try to grab a replacement weapon once they are back on their feet, instead of relying on inconsistent vanilla behavior. Off by default. It depends on reading the game's internal state text, which has only been tested in English.
+
+## Settings
+
+All settings are configurable in game through a Disarm tab in the Options menu.
+
+| Setting | Default | Notes |
 | --- | --- | --- |
-| `DISARM_HOTKEY` | `VK_F10` | Hotkey (any Windows VK_ code). |
-| `ENABLE_HOTKEY` | `1` | Bind the hotkey. |
-| `ENABLE_BUTTON` | `1` | Show the on-screen button. |
-| `DESTROY_WEAPONS` | `0` | `0` drop on ground, `1` delete the weapon. |
-| `ALLOW_DISARM_OWN` | `0` | `0` enemies/NPCs only, `1` allow your own squad. |
+| Enable Disarm | On | Master toggle |
+| Chance Multiplier | 1.0 | Scales the Disarm success chance |
+| Destroy Instead Of Drop | Off | Delete the weapon instead of dropping it |
+| Enable Kick | On | |
+| Kick Distance | 25 | Base distance a kicked weapon travels |
+| Enable KO Weapon Drop | On | |
+| KO Drop Chance Multiplier | 1.0 | |
+| Allow Stolen Flag | On | Whether disarmed weapons can be flagged as stolen if picked up later |
+| Allow On Own Squad | Off | Lets Disarm, Kick, and KO Weapon Drop apply to your own squad too |
+| Allow AI Rearm (Beta) | Off | See AI Rearming above |
 
 ## Building
 
-KenshiLib plugins **must** be compiled with the Visual Studio 2010 (v100)
-compiler, driven from VS 2019+. See the example repo's setup notes:
-https://github.com/BFrizzleFoShizzle/KenshiLib_Examples
-and the community guide:
-https://github.com/weisspure/re_kenshi-working-solution/blob/main/README.md
+This plugin must be compiled with the Visual Studio 2010 (v100) toolset, driven from a newer Visual Studio.
 
-1. Install RE_Kenshi 0.3.1+ and the KenshiLib SDK/deps.
-2. Set the env vars the build expects: `KENSHILIB_DIR`, `KENSHILIB_DEPS_DIR`,
-   `BOOST_INCLUDE_PATH`, `DXSDK_DIR`.
-3. Open `DisarmTool.vcxproj`, build **Release | x64**. (Debug is broken in the
-   examples; build Release.)
-4. Output is `DisarmTool.dll`.
+1. Install RE_Kenshi 0.3.1 or newer.
+2. Set up the KenshiLib SDK and dependencies. See https://github.com/BFrizzleFoShizzle/KenshiLib and https://github.com/BFrizzleFoShizzle/KenshiLib_Examples for setup instructions.
+3. Set the environment variables the build expects: `KENSHILIB_DIR`, `KENSHILIB_DEPS_DIR`, `BOOST_INCLUDE_PATH`.
+4. Open `Disarm.vcxproj` and build Release, x64. Debug is not supported.
+5. Output is `Disarm.dll`.
 
 ## Installing
 
-1. Copy the built `DisarmTool.dll` into the `DisarmTool/` mod folder
-   (next to `RE_Kenshi.json`).
-2. Put that `DisarmTool/` folder in your Kenshi `mods/` directory.
-3. Enable the `DisarmTool` mod in the launcher, with RE_Kenshi active.
+1. Copy `Disarm.dll` into a `Disarm` folder inside your Kenshi `mods` directory, alongside a `RE_Kenshi.json` file listing the plugin.
+2. Enable the Disarm mod in the Kenshi launcher, with RE_Kenshi active.
 
-`RE_Kenshi.json` already lists `DisarmTool.dll`, so RE_Kenshi will load it.
+## Bug reports
 
-## How it works
+If something breaks, please include:
+- Your Kenshi version and RE_Kenshi version, both printed at the top of `RE_Kenshi_log.txt`.
+- All lines containing `Disarm:` from that log for the session where it happened.
+- What you did, what you expected, and what happened instead.
 
-- `ou->player->selectedCharacter` + `selectedCharacters` → the target set.
-- `Character::getInventory()->getEquippedWeapons(...)` → the equipped weapons.
-- `Inventory::dropItem(...)` (or `removeItemAutoDestroy`) → remove them.
-- Hotkey is polled in a hook on `GameWorld::mainLoop_GPUSensitiveStuff`
-  (edge-detected, gated on `controlEnabled`); the button hooks the
-  `TitleScreen` constructor, both following the KenshiLib examples.
+The log file lives next to your Kenshi executable.
 
-## Caveats
+## License
 
-- **Version-locked.** The KenshiLib headers carry hardcoded addresses for a
-  specific Kenshi build (the one RE_Kenshi targets). It won't load on a
-  different patch.
-- The on-screen window persists from the main menu into the game (same
-  behavior as the KillButton example); drag it out of the way or disable it.
-- If you ever see instability from the hotkey path, the button runs in the
-  UI-callback context (the proven-safe path) and does the exact same thing.
+This project is licensed under the GNU General Public License v3.0. See the `LICENSE` file for the full text.
