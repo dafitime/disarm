@@ -1,0 +1,68 @@
+name: Bug Report
+description: Report a crash or other bug in the Disarm mod
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. You don't need any GitHub experience to fill this out — just answer the questions below as best you can.
+
+        Finding your Kenshi folder: in Steam, right click Kenshi in your library → Manage → Browse local files. That folder is where all the files mentioned below live, sitting right next to `kenshi_x64.exe`.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe what went wrong, in your own words.
+      placeholder: e.g. "I picked up a weapon a Grass Pirate dropped and the game instantly crashed."
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen instead?
+    validations:
+      required: false
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce (if known)
+      description: What were you doing right before it happened? Include things like what enemy/race was involved, if you can.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: false
+
+  - type: input
+    id: versions
+    attributes:
+      label: Kenshi version and RE_Kenshi version
+      description: |
+        Open `RE_Kenshi_log.txt` (in your Kenshi folder) with Notepad. Both version numbers are printed in the first few lines at the top.
+      placeholder: e.g. Kenshi 1.0.65, RE_Kenshi 0.3.4
+    validations:
+      required: true
+
+  - type: textarea
+    id: disarm-log
+    attributes:
+      label: Disarm log lines
+      description: |
+        Still in `RE_Kenshi_log.txt`, use Ctrl+F to search for the word `Disarm:` and copy every line that contains it — ideally just from the session where the crash happened. Paste them below.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: crash-files
+    attributes:
+      label: Crash dump / full log (if the game actually crashed, not just misbehaved)
+      description: |
+        If Kenshi crashed outright (closed itself / froze), your Kenshi folder will have a file named something like `crashDump<version>_x64.dmp`. Right click it → Send to → Compressed (zipped) folder, then drag the resulting `.zip` file into this box. You can also drag in `kenshi.log` the same way — it's usually too big to paste as text.
+    validations:
+      required: false

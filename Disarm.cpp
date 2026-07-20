@@ -665,16 +665,18 @@ static void TryDropWeaponOnKO(Character* target)
     // simpler and correct without needing to know anything about slots.
     Weapon* candidate = target->getCurrentWeapon();
     if (candidate == NULL) return;
-    // Unarmed characters still return a non-NULL getCurrentWeapon() — a
-    // synthetic "FISTS" placeholder representing bare-handed combat, not a
-    // real inventory item. Live testing surfaced KODROP rolls targeting it;
-    // it hadn't actually succeeded yet, but unequipItem/dropItem on a
-    // non-real item is exactly the kind of thing that goes wrong in
-    // unpredictable ways, so it's excluded outright rather than waiting to
-    // find out what breaks.
-    if (candidate->displayName == "FISTS") return;
-
     CharStats* stats = target->getStats();
+    // Unarmed characters still return a non-NULL getCurrentWeapon() — a
+    // synthetic placeholder representing bare-handed combat, not a real
+    // inventory item. Dropping it and letting it get picked up crashes the
+    // game. This used to be caught by name ("FISTS"), but mod races and
+    // reskins (Skeletons, Grass Pirates, etc.) can carry a differently named
+    // or renamed fists item, which slipped past that check and reached
+    // players. currentWeaponType is the game's own source of truth for
+    // whether the character is actually unarmed, independent of what the
+    // placeholder item is named, so it catches all of them.
+    if (stats != NULL && stats->currentWeaponType == SKILL_UNARMED) return;
+
     int chance = GetKODropChance(stats);
     int roll = rand() % 100;
     DebugLog("Disarm:KODROP target='" + target->displayName + "'" +
